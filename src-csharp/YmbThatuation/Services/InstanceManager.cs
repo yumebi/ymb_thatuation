@@ -109,6 +109,53 @@ public class InstanceManager
 })();";
 
     /// <summary>
+    /// 隠れた状態で読み込まれ、まだ一度も音を出していないページでは、Chromium が音の読み込みを
+    /// 表示されるまで保留する(Slack が隠れたまま自分で読み込み直すと、ハドルの着信音が、表示するまで鳴らない)。
+    /// 読み込みが終わるたびに、消音のごく短い無音(0.1秒)を1回鳴らして「音を出したことのあるページ」にしておく。
+    /// data: が CSP で禁止されている場合に備えて blob: でも試し、結果を診断ログ(prime-ok / prime-paused / prime-retry / prime-ng)に残す。
+    /// 効果は実測で確かめたもので、Chromium の内部の動きに頼っている。WebView2 Runtime の更新で効かなくなる可能性があるため、ログは当面残す。
+    /// ネットワークからの読み込みは保留の対象になるため、data: / blob: を使う。
+    /// </summary>
+    private const string MediaPrimeScript = @"(function(){
+  if (window.__ymbMediaPrimed) return;
+  window.__ymbMediaPrimed = true;
+  var B64 = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==';
+  function post(ev, d) {
+    try { window.chrome.webview.postMessage({ type: 'diag', ev: ev, d: d || {}, vis: document.visibilityState, focus: document.hasFocus(), frame: 'top' }); } catch (e) {}
+  }
+  function tryPlay(src, via, next) {
+    var done = function () { if (via === 'blob') { try { URL.revokeObjectURL(src); } catch (e) {} } };
+    try {
+      var a = new Audio(src);
+      a.muted = true;
+      // 念のため、再生が終わるまで参照を持っておく
+      window.__ymbPrimeAudio = a;
+      var p = a.play();
+      if (p && p.then) {
+        p.then(function () { done(); post('prime-ok', { via: via }); },
+          function (e) {
+            done();
+            // 隠れたページの消音の再生は、省電力のため止められる(AbortError)。
+            // この場合も、隠れたまま鳴らす音が保留されなくなることを、実測で確かめた。
+            if (e && e.name === 'AbortError') { post('prime-paused', { via: via }); return; }
+            if (next) { post('prime-retry', { via: via, name: e && e.name }); next(); } else post('prime-ng', { via: via, name: e && e.name });
+          });
+      }
+    } catch (e) {
+      done();
+      if (next) next(); else post('prime-ng', { via: via, name: e && e.name });
+    }
+  }
+  tryPlay('data:audio/wav;base64,' + B64, 'data', function () {
+    try {
+      var bin = atob(B64), u = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      tryPlay(URL.createObjectURL(new Blob([u], { type: 'audio/wav' })), 'blob', null);
+    } catch (e) { post('prime-ng', { via: 'blob', name: e && e.name }); }
+  });
+})();";
+
+    /// <summary>
     /// 着信音が鳴らない問題の原因を調べるための診断用スクリプト(Slack のページだけに働く)。
     /// 音の再生要求、表示・フォーカスの変化、WebSocket の接続状態(ハドル関連のメッセージの種類だけ)を、
     /// window.chrome.webview.postMessage でホストへ送る。メッセージの本文は送らない。
@@ -341,8 +388,9 @@ public class InstanceManager
                     reloadBtn.Content = "✕";
                     if (reloadBtn.Tag is string[] labels) reloadBtn.ToolTip = labels[1];
                 };
-                webview.CoreWebView2.NavigationCompleted += (_, _) =>
+                webview.CoreWebView2.NavigationCompleted += (_, navArgs) =>
                 {
+                    if (navArgs.IsSuccess) _ = PrimeMediaAsync(webview);
                     reloadBtn.Content = "⟳";
                     if (reloadBtn.Tag is string[] labels) reloadBtn.ToolTip = labels[0];
                 };
@@ -729,6 +777,8 @@ public class InstanceManager
                     }
                     break;
                 case "diag":
+                    // 無音の再生(prime-*)は全サービスで起きるため、Slack の記録が押し出されないよう Slack だけ残す
+                    if (GetString(json, "ev").StartsWith("prime-", StringComparison.Ordinal) && !IsSlack(id)) break;
                     DiagnosticLog.Default.Write("page",
                         $"{id} {GetString(json, "frame")} {GetString(json, "ev")} vis={GetString(json, "vis")} " +
                         $"focus={(json.TryGetProperty("focus", out var focusEl) ? focusEl.ToString() : "")} " +
@@ -789,6 +839,19 @@ public class InstanceManager
     /// <summary>診断ログの対象(Slack のサービス)か。</summary>
     private bool IsSlack(string id) =>
         _configStore.Get().Instances.FirstOrDefault(i => i.Id == id)?.Recipe == "slack";
+
+    /// <summary>読み込みが終わったページで、消音の無音を1回鳴らす(MediaPrimeScript を参照)。</summary>
+    private static async Task PrimeMediaAsync(WebView2 webview)
+    {
+        try
+        {
+            if (webview.CoreWebView2 != null) await webview.CoreWebView2.ExecuteScriptAsync(MediaPrimeScript);
+        }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or InvalidOperationException or ObjectDisposedException)
+        {
+            // サービスが閉じられた直後などは、何もしない。
+        }
+    }
 
     /// <summary>そのサービスが、いまユーザーの目の前に表示されているか。</summary>
     private bool IsUserViewing(string id)
