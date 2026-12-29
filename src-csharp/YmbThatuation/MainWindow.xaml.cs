@@ -28,6 +28,8 @@ public partial class MainWindow : Window
     private string? _lastActiveId;
     private bool _stateRestored;
     private bool _startHidden;
+    private bool _startedByRecovery;
+    private readonly System.Diagnostics.Stopwatch _uptime = System.Diagnostics.Stopwatch.StartNew();
     private WindowState _lastNonMinimizedState = WindowState.Normal;
 
     public MainWindow()
@@ -42,7 +44,10 @@ public partial class MainWindow : Window
         // 「最小化で起動」: 表示してからHide()すると一瞬ウインドウが見えてしまう。
         // タスクバーにも出さず・アクティブにもせず最小化の状態で作り、WebView2の初期化
         // (Loadedで走る)が済んでから隠す。
-        _startHidden = _configStore.Get().Settings.StartMinimized;
+        // WebView2が落ちて自分で再起動した場合、落ちる前にトレイに隠れていたなら、隠れたまま起動する。
+        var args = Environment.GetCommandLineArgs();
+        _startedByRecovery = args.Contains(CrashRecovery.RecoveredArg);
+        _startHidden = _configStore.Get().Settings.StartMinimized || args.Contains(CrashRecovery.HiddenArg);
         if (_startHidden)
         {
             ShowInTaskbar = false;
@@ -94,6 +99,7 @@ public partial class MainWindow : Window
         };
         var environment = await CoreWebView2Environment.CreateAsync(
             browserExecutableFolder: null, userDataFolder: webview2DataDir, options: environmentOptions);
+        environment.BrowserProcessExited += OnBrowserProcessExited;
 
         // サイドバー
         var sidebarOptions = environment.CreateCoreWebView2ControllerOptions();
@@ -465,6 +471,46 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// 全部のWebView2が共有するブラウザプロセスが落ちると、サイドバーも含めて画面が操作できなくなる。
+    /// 部品を1つずつ作り直すより確実なので、アプリごと再起動する。
+    /// </summary>
+    private void OnBrowserProcessExited(object? sender, CoreWebView2BrowserProcessExitedEventArgs e)
+    {
+        if (e.BrowserProcessExitKind != CoreWebView2BrowserProcessExitKind.Failed) return;
+        if (_tray?.IsExiting == true) return;
+        // 各サービスの後片付け(ProcessFailed)が先に済むように、後回しにする。
+        Dispatcher.BeginInvoke(RecoverFromBrowserCrash, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    private void RecoverFromBrowserCrash()
+    {
+        var restart = CrashRecovery.ShouldRestart(_startedByRecovery, _uptime.Elapsed);
+        DiagnosticLog.Default.Write("browser-exited", $"restart={restart} uptime={_uptime.Elapsed:c}");
+
+        var exePath = Environment.ProcessPath;
+        if (restart && exePath != null)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(exePath);
+            start.ArgumentList.Add(CrashRecovery.RecoveredArg);
+            if (!IsVisible) start.ArgumentList.Add(CrashRecovery.HiddenArg);
+            System.Diagnostics.Process.Start(start);
+        }
+        else
+        {
+            // 再起動してもすぐ落ちる状態。繰り返さずに知らせて終了する。
+            var t = Translations.LoadOrEmpty(
+                Path.Combine(AppContext.BaseDirectory, "wwwroot"), _configStore!.Get().Settings.Language);
+            System.Windows.MessageBox.Show(
+                t.GetValueOrDefault("crash.repeated",
+                    "画面の表示に使う部品(WebView2)が、続けて停止しました。アプリを終了します。PCを再起動してから、もう一度起動してください。"),
+                "YMB Thatuation", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        if (_tray != null) _tray.Quit();
+        else Close();
+    }
+
+    /// <summary>
     /// WebView2のDispose()はブラウザプロセスへ終了要求を送るだけで、実際の終了は非同期。
     /// アプリ本体が先に終了するとmsedgewebview2.exeが孤児プロセスとして残るため、
     /// 共有環境のブラウザプロセス本体が終了するまで(タイムアウト付きで)待つ。
@@ -538,7 +584,8 @@ public partial class MainWindow : Window
     private void SaveWindowState()
     {
         if (!_stateRestored) return;
-        _windowState?.Save(this, _instanceManager?.ActiveId);
+        // WebView2が落ちた時は ActiveId が消えるので、直前に表示していたものを保存する。
+        _windowState?.Save(this, _instanceManager?.ActiveId ?? _instanceManager?.ActiveIdBeforeCrash);
     }
 
     /// <summary>

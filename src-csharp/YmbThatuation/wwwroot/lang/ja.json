@@ -181,5 +181,6 @@
   "download.done": "ダウンロード完了 ・ クリックでフォルダを開く",
   "download.failed": "ダウンロードがキャンセル/失敗しました",
   "tray.reset_position": "ウインドウ位置をリセット",
-  "sidebar.update": "新しいバージョン v{version} があります(クリックでダウンロードページを開く)"
+  "sidebar.update": "新しいバージョン v{version} があります(クリックでダウンロードページを開く)",
+  "crash.repeated": "画面の表示に使う部品(WebView2)が、続けて停止しました。アプリを終了します。PCを再起動してから、もう一度起動してください。"
 }

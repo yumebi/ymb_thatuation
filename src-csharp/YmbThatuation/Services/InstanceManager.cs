@@ -253,6 +253,9 @@ public class InstanceManager
     private int _backgroundTick;
 
     public string? ActiveId { get; private set; }
+
+    /// <summary>ブラウザプロセスが落ちた時に表示していたサービス。再起動後に同じ画面へ戻すために使う。</summary>
+    public string? ActiveIdBeforeCrash { get; private set; }
     public string? PendingWakeId { get; private set; }
     public IpcBridge? Bridge { get; set; }
     public TrayService? Tray { get; set; }
@@ -989,6 +992,7 @@ public class InstanceManager
         }
         if (ActiveId == id)
         {
+            ActiveIdBeforeCrash = id;
             ActiveId = null;
             _welcomePanel.Visibility = Visibility.Visible;
         }
